@@ -1,50 +1,48 @@
-# LINE AI Bot Portfolio | TypeScript
+# LINE Function Calling Bot · TypeScript
 
-**LINEで「10時の空き会議室は？」と聞くと、ツールを呼び、結果から答える。** LINE Botの個人開発で扱ったWebhook・ツール連携・エラー処理を、架空の会議室データで再現したポートフォリオです。既存Botの設定・データ・Git履歴は含めていません。
+LINE上の質問を受け取り、Geminiが計算・日時・天気などから必要なツールを選び、実行結果をもとに回答するBotです。個人開発したLINE Botの **Function Callingループ・ツール実装・LINE署名検証** を切り出した公開版で、キーワードで処理を振り分けるサンプルではありません。
 
-An offline LINE webhook and AI tool-calling demo. It uses a deterministic stand-in for the model and fake meeting-room data. It never calls LINE, Gemini, or a real calendar.
+## 実際に動かす
 
-## 30秒で試す
-
-Node.js 22.18以上。依存パッケージ、APIキー、LINEアカウントは不要です。
+Node.js 22.18以上。まずキー不要・外部通信なしの固定レスポンスで一連の動きを確認できます。
 
 ```sh
+npm ci
 npm run demo
 npm test
+npm run typecheck
 ```
+
+入力例: 「12,800円を3人で割った金額と、ロンドンの現在時刻を教えて。さらに、1人分の10%も計算して。」
 
 ```text
-LINE入力（架空）: 10時の空き会議室は？
-LINE返信（送信なし）: 空いている会議室: デモ会議室 A、デモ会議室 B
-初回: HTTP 200
-同じイベントの再配信: HTTP 200（追加返信なし）
+1回目のモデル応答  calculate + get_datetime
+2回目のモデル応答  calculate（前のツール結果を使う）
+3回目のモデル応答  自然文の回答
+再配信              同じWebhookイベントは再処理しない
 ```
 
-空きなしも試せます: `npm run demo -- "15時の空き会議室は？"`。
+実際のGeminiで試す場合は、ローカルの `.env` または環境変数に自分の `GEMINI_API_KEY` を設定してください。キーはコミットしないでください。
 
-## どこを見ればいいか
+```sh
+npm run demo -- --live "12,800円を3人で割って。1人分の10%も計算して。"
+```
 
-| ファイル | 実装 |
+ここで実際にGemini APIへ入力とツール結果を送信します。天気を尋ねるとOpen-Meteoにも問い合わせ、`SERPAPI_API_KEY` を任意で設定した場合はWeb検索も利用できます。個人情報を入力せず、料金・利用条件は各サービスで確認してください。どちらのモードでもLINEには実送信しません。メモはデモ中のメモリにのみ保存され、終了時に消えます。
+
+## コードの見どころ
+
+| 実装 | ポイント |
 | --- | --- |
-| [`src/bot.ts`](src/bot.ts) | 受信ボディのHMAC検証、イベントの絞り込み、重複抑止、ツール名・引数の検証 |
-| [`src/demo.ts`](src/demo.ts) | 架空のツールデータとモデル・返信アダプター、同じイベントの再配信 |
-| [`test/bot.test.ts`](test/bot.test.ts) | 正常系、署名不一致、同時再配信、不正な引数、依存サービス・返信アダプターの障害など |
+| [`src/agent.ts`](src/agent.ts) | Geminiのネイティブ `functionCall` を実行。1応答内の複数呼び出しと、結果を受けて別のツールを呼ぶ連続呼び出しの両方に対応。返されたmodelパートを `thoughtSignature` ごと保持し、対応するIDの `functionResponse` を返します。 |
+| [`src/tools.ts`](src/tools.ts) | Zodのスキーマからツール定義を作り、実行直前にも引数を検証。計算・日時・天気・検索・メモの7ツール。予期しないツール名や引数は拒否します。 |
+| [`src/line.ts`](src/line.ts) / [`src/bot.ts`](src/bot.ts) | 生のWebhook本文で署名を検証し、イベントIDで再配信を抑止。LINE形式の返信アダプターと、ネットワークを使わずに試せるハンドラーを分離。 |
+| [`test/agent.test.ts`](test/agent.test.ts) | 実際のRESTリクエスト形式を固定レスポンスで検証。複数・連続呼び出し、署名の保持、引数検証、再試行上限をカバー。 |
 
-```mermaid
-flowchart LR
-    E["LINEの受信イベント（ローカルで模擬）"] --> V["署名とイベントを検証"]
-    V --> D["イベントIDで再配信を抑止"]
-    D --> M["モデルアダプターがツールを選択"]
-    M --> T["許可リストと引数を検証"]
-    T --> F["架空の空き会議室を照会"]
-    F --> R["結果から返信文を作成"]
-    R --> O["返信をコンソールに表示"]
-```
+### なぜその実装か
 
-### 設計上の判断
+- **モデルが提案し、アプリが実行する。** 保存や削除は元のLINEメッセージが明示コマンドと一致する場合だけ。成功時はモデルにもう一度尋ねず、実行結果から確定の返信を返します。
+- **外部障害を区別する。** 一部の一時エラーに限ってGeminiを1回再試行し、429や同じLINE返信トークンの曖昧な送信失敗は自動再試行しません。ツールラウンド・総呼び出し数・処理時間に上限があります。
+- **元の本番環境に接続しない。** 本番のBot識別子・URL・OAuthクライアント設定・稼働データ・秘匿値・元のGit履歴は含めていません。個人アカウント連携とCloudflare側の本番キューは公開範囲外です。デモの再配信抑止は単一プロセス内のみで、再起動や水平分割後の重複排除は保証しません。
 
-- **モデルには実行権限を渡さない。** モデル相当の出力は未検証データとして扱い、ツール名と引数をサーバー側で検証します。
-- **イベントの再配信と、返信の再送は別問題。** イベントIDを先に確保して多重実行を抑え、返信結果が不明なときは同じトークンを自動再送しません。
-- **デモと本番構成を分ける。** このサンプルは同期で処理し、重複を単一プロセス内のメモリで管理します。再起動・複数インスタンス間では保持されず、exactly-onceは保証しません。本番化するなら、受信時のサイズ制限・署名検証、永続キューとイベントIDの一意制約、外部呼び出しのタイムアウト、監視を用意します。Gemini等の実モデルやLINE返信APIは差し替え点として示すだけで、このリポジトリからは利用しません。
-
-参考: [LINEの署名検証](https://developers.line.biz/ja/docs/messaging-api/verify-webhook-signature/) · [Webhookの受信](https://developers.line.biz/ja/docs/messaging-api/receiving-messages/)
+[Gemini Function Calling](https://ai.google.dev/gemini-api/docs/function-calling) · [LINEのWebhook署名検証](https://developers.line.biz/ja/docs/messaging-api/verify-webhook-signature/)

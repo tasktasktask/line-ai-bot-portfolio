@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import test from 'node:test';
-import { createWebhook, type Reply, type ToolModel } from '../src/bot.ts';
+import { createWebhook, type Reply } from '../src/bot.ts';
 
 const fixtureSecret = 'demo-fixture-not-a-credential';
 const sign = (body: string) => createHmac('sha256', fixtureSecret).update(body).digest('base64');
@@ -11,21 +11,16 @@ const event = (id = 'event-1') => ({
   message: { type: 'text', text: '10時の空き会議室は？' },
 });
 const encode = (...events: unknown[]) => JSON.stringify({ events });
-const normalModel: ToolModel = {
-  async decide() { return { kind: 'tool', name: 'find_room', args: { hour: 10 } }; },
-  async respond(_prompt, result) { return result.ok ? result.rooms[0] ?? '空きなし' : '取得できませんでした'; },
-};
-
-function setup(model = normalModel, findRoom = async (_hour: number): Promise<string[]> => ['Demo Room A']) {
+function setup(answer = async (_prompt: string): Promise<string> => 'Demo response') {
   const replies: Reply[] = [];
-  const webhook = createWebhook({ secret: fixtureSecret, model, findRoom, sendReply: async (r) => { replies.push(r); } });
+  const webhook = createWebhook({ secret: fixtureSecret, answer, sendReply: async (r) => { replies.push(r); } });
   return { webhook, replies, deliver: (raw: string) => webhook(raw, sign(raw)) };
 }
 
-test('a signed one-to-one text event returns the result of the room lookup', async () => {
+test('a signed one-to-one text event returns the agent response', async () => {
   const { deliver, replies } = setup();
   assert.equal(await deliver(encode(event())), 200);
-  assert.deepEqual(replies, [{ token: 'fixture-reply', text: 'Demo Room A' }]);
+  assert.deepEqual(replies, [{ token: 'fixture-reply', text: 'Demo response' }]);
 });
 
 test('a signature is validated against the exact raw bytes', async () => {
@@ -59,33 +54,17 @@ test('signed malformed or oversized messages are rejected', async () => {
   assert.equal(await deliver('x'.repeat(70_000)), 413);
 });
 
-test('unknown tool names and invalid arguments never invoke the dependency', async () => {
-  let calls = 0;
-  for (const args of [
-    { name: 'not_allowed', args: { hour: 10 } },
-    { name: 'find_room', args: { hour: 26 } },
-    { name: 'find_room', args: { hour: '10' } },
-    { name: 'find_room', args: { hour: 10, extra: true } },
-  ]) {
-    const model: ToolModel = { ...normalModel, async decide() { return { kind: 'tool', ...args }; } };
-    const { deliver, replies } = setup(model, async () => { calls++; return []; });
-    assert.equal(await deliver(encode(event())), 200);
-    assert.match(replies[0].text, /対応できません/);
-  }
-  assert.equal(calls, 0);
-});
-
-test('a tool outage returns a neutral response without exposing the internal error', async () => {
-  const { deliver, replies } = setup(normalModel, async () => { throw new Error('internal fixture'); });
+test('model errors produce a neutral response without exposing private details', async () => {
+  const { deliver, replies } = setup(async () => { throw new Error('private provider detail'); });
   assert.equal(await deliver(encode(event())), 200);
-  assert.match(replies[0].text, /取得できません/);
-  assert.doesNotMatch(replies[0].text, /internal fixture/);
+  assert.match(replies[0].text, /回答できません/);
+  assert.doesNotMatch(replies[0].text, /private provider detail/);
 });
 
 test('an ambiguous reply failure is propagated without automatically resending the token', async () => {
   let attempts = 0;
   const webhook = createWebhook({
-    secret: fixtureSecret, model: normalModel, findRoom: async () => ['Demo Room A'],
+    secret: fixtureSecret, answer: async () => 'Demo response',
     sendReply: async () => { attempts++; throw new Error('ambiguous reply failure'); },
   });
   const raw = encode(event());
